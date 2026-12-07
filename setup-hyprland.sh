@@ -15,8 +15,8 @@
 # Usage:
 #   chmod +x setup-hyprland.sh
 #   ./setup-hyprland.sh
-#   ./setup-hyprland.sh --profile desktop   # skip prompt (used by updater)
-#   ./setup-hyprland.sh --profile laptop
+#   ./setup-hyprland.sh --profile desktop --ai enabled   # skip prompts (used by updater)
+#   ./setup-hyprland.sh --profile laptop  --ai disabled
 #
 # NOTE: Everything package-related runs with --noconfirm EXCEPT the `steam`
 # install itself, which is left interactive so you can pick the correct
@@ -28,6 +28,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/quickshell"
 PROFILE_FILE="$STATE_DIR/device-profile"
+AI_FILE="$STATE_DIR/ai-features"
 SETTINGS_FILE="$STATE_DIR/settings.json"
 
 log()  { echo -e "\e[1;32m[+]\e[0m $*"; }
@@ -41,9 +42,10 @@ if [[ $EUID -eq 0 ]]; then
 fi
 
 ### ---------------------------------------------------------------------
-### 0. Device profile selection (Laptop vs Desktop)
+### 0. Device profile & AI features selection
 ### ---------------------------------------------------------------------
 DEVICE_PROFILE="${DEVICE_PROFILE:-}"
+AI_FEATURES="${AI_FEATURES:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -54,6 +56,15 @@ while [[ $# -gt 0 ]]; do
             ;;
         --profile=*)
             DEVICE_PROFILE="${1#*=}"
+            shift
+            ;;
+        --ai)
+            [[ $# -ge 2 ]] || { err "--ai requires 'enabled' or 'disabled'."; exit 2; }
+            AI_FEATURES="$2"
+            shift 2
+            ;;
+        --ai=*)
+            AI_FEATURES="${1#*=}"
             shift
             ;;
         *)
@@ -101,6 +112,46 @@ esac
 mkdir -p "$STATE_DIR"
 printf '%s\n' "$DEVICE_PROFILE" > "$PROFILE_FILE"
 log "Device profile set to: $DEVICE_PROFILE (saved to $PROFILE_FILE)"
+
+if [[ -z "$AI_FEATURES" ]]; then
+    SAVED_AI=""
+    if [[ -f "$AI_FILE" ]]; then
+        SAVED_AI="$(tr -d '[:space:]' < "$AI_FILE")"
+    fi
+    echo ""
+    echo "Enable AI Agent features?"
+    echo "  1) Yes (AI Agents launcher menu, live Antigravity & Hermes CLI status pills,"
+    echo "          minimize-to-bar, and notifications — installs Antigravity CLI & Hermes CLI)"
+    echo "  2) No  (disables all AI features; neither CLI will be installed)"
+    while true; do
+        if [[ "$SAVED_AI" == "disabled" ]]; then
+            read -r -p "Enable AI features? [y/N, default N]: " ai_choice
+            ai_choice="${ai_choice:-n}"
+        elif [[ "$SAVED_AI" == "enabled" ]]; then
+            read -r -p "Enable AI features? [Y/n, default Y]: " ai_choice
+            ai_choice="${ai_choice:-y}"
+        else
+            read -r -p "Enable AI features? [y/n]: " ai_choice
+        fi
+        case "${ai_choice,,}" in
+            1|y|yes|enable|enabled|true)  AI_FEATURES="enabled";  break ;;
+            2|n|no|disable|disabled|false) AI_FEATURES="disabled"; break ;;
+            *) warn "Please enter y (yes) or n (no)." ;;
+        esac
+    done
+fi
+
+case "${AI_FEATURES,,}" in
+    y|yes|enable|enabled|true|1)   AI_FEATURES="enabled" ;;
+    n|no|disable|disabled|false|0) AI_FEATURES="disabled" ;;
+    *)
+        err "Invalid --ai value '$AI_FEATURES'. Expected 'enabled' or 'disabled'."
+        exit 2
+        ;;
+esac
+
+printf '%s\n' "$AI_FEATURES" > "$AI_FILE"
+log "AI features set to: $AI_FEATURES (saved to $AI_FILE)"
 
 # Keep sudo alive for the whole script
 sudo -v
@@ -280,7 +331,7 @@ copy_config_dir() {
         rm -rf -- "$dst"
         mkdir -p "$dst"
         cp -a "$src/." "$dst/"
-        chmod +x "$dst/run.sh" "$dst/install-dependencies.sh" "$dst/scripts/"*.sh
+        chmod +x "$dst/run.sh" "$dst/install-dependencies.sh" "$dst/scripts/"*.sh "$dst/scripts/"*.py
         log "  -> $dst"
     else
         err "  Missing source directory: $src"
@@ -312,11 +363,20 @@ if [[ "$DEVICE_PROFILE" == "desktop" ]]; then
         "$HOME/.config/quickshell/services/SettingsService.qml"
 fi
 
-# Persist desktopMode in ~/.local/state/quickshell/settings.json so existing
-# state files never override the chosen machine profile.
-python3 - "$SETTINGS_FILE" "$DEVICE_PROFILE" <<'PY'
+# Apply AI features preference (hide all AI UI/services when disabled)
+if [[ "$AI_FEATURES" == "disabled" ]]; then
+    log "AI features disabled: removing AI Agents keybind and disabling AI UI/services..."
+    sed -i '/popups toggle agents/d' "$HOME/.config/hypr/hyprland.lua"
+    sed -i \
+        -e 's/property bool   aiFeaturesEnabled: true/property bool   aiFeaturesEnabled: false/' \
+        "$HOME/.config/quickshell/services/SettingsService.qml"
+fi
+
+# Persist desktopMode and aiFeaturesEnabled in ~/.local/state/quickshell/settings.json
+# so existing state files never override the chosen options.
+python3 - "$SETTINGS_FILE" "$DEVICE_PROFILE" "$AI_FEATURES" <<'PY'
 import json, os, sys
-path, profile = sys.argv[1], sys.argv[2]
+path, profile, ai_mode = sys.argv[1], sys.argv[2], sys.argv[3]
 data = {}
 if os.path.exists(path):
     try:
@@ -326,6 +386,7 @@ if os.path.exists(path):
         data = {}
 is_desktop = (profile == "desktop")
 data["desktopMode"] = is_desktop
+data["aiFeaturesEnabled"] = (ai_mode == "enabled")
 if is_desktop:
     data["ccShowBrightness"] = False
     data["ccShowBattery"] = False
@@ -377,6 +438,136 @@ LUA
 }
 
 ensure_kitty_maximize_rule
+
+### ---------------------------------------------------------------------
+### 6b. Optional AI CLI tools (Antigravity CLI & Hermes CLI) + Quickshell hooks
+### ---------------------------------------------------------------------
+if [[ "$AI_FEATURES" == "enabled" ]]; then
+    log "Setting up AI CLI tools (Antigravity CLI & Hermes CLI) and Quickshell status hooks..."
+
+    if ! command -v agy >/dev/null 2>&1 && [[ ! -x "$HOME/.gemini/bin/agy" ]]; then
+        log "Installing Antigravity CLI (agy)..."
+        curl -fsSL https://antigravity.google/cli/install.sh | bash \
+            || warn "Antigravity CLI install failed — you can install it later with: curl -fsSL https://antigravity.google/cli/install.sh | bash"
+    else
+        log "Antigravity CLI (agy) already installed, skipping."
+    fi
+
+    if ! command -v hermes >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/hermes" ]]; then
+        log "Installing Hermes CLI (hermes)..."
+        curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash \
+            || warn "Hermes CLI install failed — you can install it later with: curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash"
+    else
+        log "Hermes CLI (hermes) already installed, skipping."
+    fi
+
+    # Configure Antigravity CLI hooks (~/.gemini/config/hooks.json)
+    log "Configuring Antigravity CLI status hooks..."
+    python3 - <<'PY'
+import json, os
+
+hooks_path = os.path.expanduser("~/.gemini/config/hooks.json")
+os.makedirs(os.path.dirname(hooks_path), exist_ok=True)
+
+data = {}
+if os.path.exists(hooks_path):
+    try:
+        with open(hooks_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data = loaded
+    except Exception:
+        data = {}
+
+cmd = "python3 ~/.config/quickshell/scripts/agy-hook.py"
+data["quickshell-status"] = {
+    "SessionStart": [{"type": "command", "command": cmd, "timeout": 5}],
+    "PreInvocation": [{"type": "command", "command": cmd, "timeout": 5}],
+    "PreToolUse": [{"matcher": "ask_question", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
+    "PostInvocation": [{"type": "command", "command": cmd, "timeout": 5}],
+    "Stop": [{"type": "command", "command": cmd, "timeout": 5}],
+}
+
+with open(hooks_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+
+    # Configure Hermes CLI hooks (~/.hermes/config.yaml + allowlist)
+    log "Configuring Hermes CLI status hooks..."
+    python3 - <<'PY'
+import json, os
+from datetime import datetime, timezone
+
+hermes_dir = os.path.expanduser("~/.hermes")
+os.makedirs(hermes_dir, exist_ok=True)
+cfg_path = os.path.join(hermes_dir, "config.yaml")
+hook_script = os.path.expanduser("~/.config/quickshell/scripts/hermes-hook.py")
+cmd = f"python3 {hook_script}"
+events = [
+    "pre_llm_call",
+    "post_tool_call",
+    "on_human_input_request",
+    "pre_approval_request",
+    "on_human_input_resolved",
+    "post_approval_response",
+    "on_session_end",
+    "agent_loop_stopped",
+]
+
+existing_text = ""
+if os.path.exists(cfg_path):
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        existing_text = f.read()
+
+if "hermes-hook.py" not in existing_text:
+    lines = ["", "hooks:"]
+    for ev in events:
+        lines.append(f"  {ev}:")
+        lines.append(f"    - command: {cmd}")
+        lines.append("      timeout: 5")
+    block = "\n".join(lines) + "\n"
+    if existing_text and not existing_text.endswith("\n"):
+        block = "\n" + block
+    with open(cfg_path, "a", encoding="utf-8") as f:
+        f.write(block)
+
+# Pre-allowlist only our hermes-hook.py entries so Hermes runs them without 8 consent prompts.
+allow_path = os.path.join(hermes_dir, "shell-hooks-allowlist.json")
+allow_data = {"version": 1, "approvals": []}
+if os.path.exists(allow_path):
+    try:
+        with open(allow_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict) and isinstance(loaded.get("approvals"), list):
+                allow_data = loaded
+    except Exception:
+        pass
+
+existing_pairs = {
+    (a.get("event"), a.get("command"))
+    for a in allow_data["approvals"]
+    if isinstance(a, dict)
+}
+now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+mtime = os.path.getmtime(hook_script) if os.path.exists(hook_script) else 0.0
+for ev in events:
+    if (ev, cmd) not in existing_pairs:
+        allow_data["approvals"].append({
+            "event": ev,
+            "command": cmd,
+            "approved_at": now,
+            "script_mtime": mtime,
+        })
+
+with open(allow_path, "w", encoding="utf-8") as f:
+    json.dump(allow_data, f, indent=2)
+    f.write("\n")
+PY
+else
+    log "AI features disabled — skipping Antigravity CLI, Hermes CLI, and AI hook setup."
+fi
 
 ### ---------------------------------------------------------------------
 ### 7. Auto-mount secondary internal drives & show in Nautilus sidebar
