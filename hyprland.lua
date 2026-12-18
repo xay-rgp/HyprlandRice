@@ -199,3 +199,9 @@ hl.window_rule({
     no_shadow = true,
     no_blur = true,
 })
+
+hl.window_rule({
+    name = "clion-opacity",
+    match = { class = "^jetbrains-clion$" },
+    opacity = "0.75 0.70",
+})
